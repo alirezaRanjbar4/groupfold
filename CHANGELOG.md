@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Verify train and validation files with reusable row buffers. Keep exact byte, length and SHA-256 checks and report invalid source escapes with a line number.
+
 ## 0.2.0
 
 - Add read-only `verify` for a saved manifest and artifacts against original input and a recomputed `group-sse-v1` plan. It validates strict manifest structure and expected filenames, then checks actual bytes, lengths and hashes against the source assignment, including modified files with rewritten manifest hashes.

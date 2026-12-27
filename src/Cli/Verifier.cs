@@ -60,6 +60,10 @@ public static class Verifier
         var directory = Path.GetFullPath(artifactDirectory);
         if (!Directory.Exists(directory)) throw new InputException("Artifact directory does not exist.");
         var checkedCount = 0; long totalBytes = 0;
+        // Reuse two row-sized buffers across all folds. The encoded newline is part of the artifact.
+        var maxRowBytes = plan.Rows.Max(row => Encoding.UTF8.GetByteCount(row.Raw)) + 1;
+        var expectedBuffer = new byte[maxRowBytes];
+        var buffer = new byte[Math.Max(8192, maxRowBytes)];
         for (var i = 0; i < manifest.Artifacts.Length; i++)
         {
             var declared = manifest.Artifacts[i];
@@ -69,28 +73,41 @@ public static class Verifier
             using var actual = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (actual.Length > MaxArtifactBytes || actual.Length > MaxArtifactBytes - totalBytes)
                 throw new InputException("Combined artifact bytes exceed the 256 MiB verification limit.");
-            using var expected = new MemoryStream();
-            var fold = i / 2; var validation = i % 2 == 1;
-            for (var row = 0; row < plan.Rows.Length; row++)
-                if ((plan.Assignments[row] == fold) == validation)
-                {
-                    var bytes = Encoding.UTF8.GetBytes(plan.Rows[row].Raw + "\n");
-                    if (expected.Length + bytes.Length > MaxArtifactBytes) throw new InputException("Expected artifact exceeds verification limit.");
-                    expected.Write(bytes);
-                }
-            expected.Position = 0;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[8192]; var expectedBuffer = new byte[8192];
-            long actualBytes = 0; bool matches = true; int read;
-            while ((read = actual.Read(buffer)) > 0)
+            var fold = i / 2;
+            var validation = i % 2 == 1;
+            long actualBytes = 0;
+            var matches = true;
+            for (var row = 0; row < plan.Rows.Length; row++)
             {
-                actualBytes += read; totalBytes += read;
-                if (totalBytes > MaxArtifactBytes) throw new InputException("Combined artifact bytes exceed the 256 MiB verification limit.");
-                hash.AppendData(buffer, 0, read);
-                var expectedRead = expected.ReadAtLeast(expectedBuffer, read, throwOnEndOfStream: false);
-                if (expectedRead != read || !buffer.AsSpan(0, read).SequenceEqual(expectedBuffer.AsSpan(0, expectedRead))) matches = false;
+                if ((plan.Assignments[row] == fold) != validation) continue;
+                var length = Encoding.UTF8.GetBytes(plan.Rows[row].Raw, expectedBuffer);
+                expectedBuffer[length++] = (byte)'\n';
+                var read = actual.ReadAtLeast(buffer.AsSpan(0, length), length, throwOnEndOfStream: false);
+                Observe(read);
+                if (!buffer.AsSpan(0, read).SequenceEqual(expectedBuffer.AsSpan(0, length)))
+                {
+                    matches = false;
+                    break;
+                }
             }
-            if (expected.Position != expected.Length) matches = false;
+
+            // Cover trailing data and hash the full file even after an early mismatch.
+            int extra;
+            while ((extra = actual.Read(buffer)) > 0)
+            {
+                matches = false;
+                Observe(extra);
+            }
+
+            void Observe(int count)
+            {
+                actualBytes += count;
+                totalBytes += count;
+                if (totalBytes > MaxArtifactBytes) throw new InputException("Combined artifact bytes exceed the 256 MiB verification limit.");
+                hash.AppendData(buffer, 0, count);
+            }
+
             var digest = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
             if (!matches || actualBytes != declared.Bytes || !string.Equals(digest, declared.Sha256, StringComparison.OrdinalIgnoreCase))
                 findings.Add(new("GFV004", "Artifact bytes, length or SHA-256 differ from the source assignment or manifest.", declared.Name));

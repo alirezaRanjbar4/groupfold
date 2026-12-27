@@ -28,6 +28,54 @@ public sealed class VerificationTests : IDisposable
     private static string Hash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
     private static string[] Arguments((string Source, string Directory, string Manifest) f) => ["verify", "--input", f.Source, "--manifest", f.Manifest, "--artifact-dir", f.Directory];
 
+    [Theory]
+    [InlineData("truncate")]
+    [InlineData("extend")]
+    [InlineData("replace")]
+    public void VerifierChecksExactLongUtf8RowsEvenWithMatchingManifestHashes(string change)
+    {
+        var source = Path.Combine(root, "long.jsonl");
+        var output = Path.Combine(root, "folds");
+        var payload = new string('ف', 9000);
+        var lines = Enumerable.Range(0, 6).Select(i =>
+            $$"""{"id":"id-{{i}}","group":"g-{{i}}","label":"A","payload":"{{payload}}"}""");
+        File.WriteAllText(source, string.Join("\r\n", lines), new UTF8Encoding(true));
+        Exporter.Write(Planner.Plan(source, 2, 1), output);
+        var manifest = Path.Combine(output, "manifest.json");
+        Assert.True(Verifier.Verify(source, manifest, output).Passed);
+
+        var path = Path.Combine(output, "train-01.jsonl");
+        var bytes = File.ReadAllBytes(path);
+        if (change == "truncate") bytes = bytes[..^1];
+        else if (change == "extend") bytes = [.. bytes, 10];
+        else bytes[8192] ^= 1;
+        File.WriteAllBytes(path, bytes);
+        var node = JsonNode.Parse(File.ReadAllText(manifest))!;
+        var entry = node["artifacts"]![0]!;
+        entry["sha256"] = Hash(path);
+        entry["bytes"] = bytes.Length;
+        File.WriteAllText(manifest, node.ToJsonString());
+
+        var report = Verifier.Verify(source, manifest, output);
+        Assert.False(report.Passed);
+        Assert.Equal(4, report.ArtifactsChecked);
+        var finding = Assert.Single(report.Findings);
+        Assert.Equal("GFV004", finding.Code);
+        Assert.Equal("train-01.jsonl", finding.Artifact);
+    }
+
+    [Fact]
+    public void InvalidSourceEscapeReturnsALineNumberWithoutEchoingTheRecord()
+    {
+        var f = Fixture();
+        File.WriteAllText(f.Source, """{"id":"\uD800","group":"private","label":"a"}""");
+        var result = Run(Arguments(f));
+        Assert.Equal(2, result.Code);
+        Assert.Empty(result.Output);
+        Assert.Contains("line 1", result.Error);
+        Assert.DoesNotContain("private", result.Error);
+    }
+
     [Fact]
     public void ValidArtifactsAreReadOnlyAndReportContainsNoPrivateRows()
     {
