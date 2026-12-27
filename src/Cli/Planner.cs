@@ -68,6 +68,7 @@ public static class Planner
                 rows.Add(new(group, label, raw, line));
             }
             catch (JsonException) { throw new InputException($"Invalid JSON object or id/group/label fields at line {line}; duplicate properties are prohibited."); }
+            catch (InvalidOperationException) { throw new InputException($"Invalid Unicode in JSON fields at line {line}."); }
         }
         if (rows.Count == 0) throw new InputException("Dataset is empty.");
         var labels = labelSet.Order(StringComparer.Ordinal).ToArray();
